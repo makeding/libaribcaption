@@ -1,0 +1,5 @@
+libaribcaption (1.1.2-1) unstable; urgency=medium
+
+  * Package the ARIB caption library for Debian.
+
+ -- Augma Contributors <augma@huggy.moe>  Tue, 08 Dec 2026 17:00:00 +0900

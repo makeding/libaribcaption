@@ -1,0 +1,19 @@
+Source: libaribcaption
+Section: libs
+Priority: optional
+Maintainer: Augma Contributors <augma@huggy.moe>
+Build-Depends: debhelper-compat (= 13), cmake (>= 3.28), pkg-config, libfontconfig-dev, libfreetype-dev, libpng-dev, libplutosvg-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: libaribcaption0
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: ARIB caption decoder and renderer
+ Caption decoder and renderer for ARIB television broadcasts.
+
+Package: libaribcaption-dev
+Architecture: any
+Depends: ${misc:Depends}, libaribcaption0 (= ${binary:Version})
+Description: Development files for libaribcaption
+ Headers and build metadata for the ARIB caption library.
