@@ -25,7 +25,9 @@
 #else
     #include <ApplicationServices/ApplicationServices.h>
 #endif
+#include <cstdint>
 #include <memory>
+#include <string>
 #include "aribcaption/context.hpp"
 #include "base/logger.hpp"
 #include "base/scoped_cfref.hpp"
@@ -50,12 +52,17 @@ public:
     FontProviderType GetType() override;
     bool Initialize() override;
     void SetLanguage(uint32_t iso6392_language_code) override;
-    Result<FontfaceInfo, FontProviderError> GetFontFace(const std::string& font_name,
-                                                        std::optional<uint32_t> ucs4) override;
+    Result<FontfaceInfo, FontProviderError> GetFontFace(const std::string& font_name) override;
+    Result<FontfaceInfo, FontProviderError> GetFallbackFontFace(uint32_t ucs4,
+                                                                std::string_view base_family_name) override;
 private:
     std::shared_ptr<Logger> log_;
 
     uint32_t iso6392_language_code_ = 0;
+
+    std::string cached_base_family_name_;
+    uint32_t cached_base_language_code_ = 0;
+    ScopedCFRef<CTFontRef> cached_base_font_;
 };
 
 }  // namespace aribcaption

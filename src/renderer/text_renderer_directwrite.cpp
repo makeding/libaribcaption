@@ -18,7 +18,8 @@
 
 #include <cassert>
 #include <cmath>
-#include <functional>
+#include <cstring>
+#include <vector>
 #include "base/floating_helper.hpp"
 #include "base/unicode_helper.hpp"
 #include "base/utf_helper.hpp"
@@ -30,32 +31,92 @@
 
 namespace aribcaption {
 
+static bool GetFontFaceFiles(IDWriteFontFace* face, std::vector<ComPtr<IDWriteFontFile>>& out_files) {
+    UINT32 count = 0;
+    if (FAILED(face->GetFiles(&count, nullptr)) || count == 0) {
+        return false;
+    }
+    std::vector<IDWriteFontFile*> raw_files(count, nullptr);
+    if (FAILED(face->GetFiles(&count, raw_files.data()))) {
+        return false;
+    }
+    out_files.resize(count);
+    for (UINT32 i = 0; i < count; i++) {
+        out_files[i].Attach(raw_files[i]);
+    }
+    return true;
+}
+
+// IDWriteFontFace3::Equals() requires Windows 10, compare face index, simulations and file identities instead
+static bool IsSameFontFace(IDWriteFontFace* a, IDWriteFontFace* b) {
+    if (a == b) {
+        return true;
+    }
+    if (!a || !b || a->GetIndex() != b->GetIndex() || a->GetSimulations() != b->GetSimulations()) {
+        return false;
+    }
+
+    std::vector<ComPtr<IDWriteFontFile>> files_a;
+    std::vector<ComPtr<IDWriteFontFile>> files_b;
+    if (!GetFontFaceFiles(a, files_a) || !GetFontFaceFiles(b, files_b) || files_a.size() != files_b.size()) {
+        return false;
+    }
+
+    for (size_t i = 0; i < files_a.size(); i++) {
+        ComPtr<IDWriteFontFileLoader> loader_a;
+        ComPtr<IDWriteFontFileLoader> loader_b;
+        const void* key_a = nullptr;
+        const void* key_b = nullptr;
+        UINT32 key_size_a = 0;
+        UINT32 key_size_b = 0;
+        if (FAILED(files_a[i]->GetLoader(&loader_a)) || FAILED(files_b[i]->GetLoader(&loader_b)) ||
+            FAILED(files_a[i]->GetReferenceKey(&key_a, &key_size_a)) ||
+            FAILED(files_b[i]->GetReferenceKey(&key_b, &key_size_b))) {
+            return false;
+        }
+        if (loader_a.Get() != loader_b.Get() || key_size_a != key_size_b || std::memcmp(key_a, key_b, key_size_a) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct CollectedUnderline {
+    DWRITE_UNDERLINE underline;
+    float baseline_origin_y;
+};
+
+// Collects glyph run outlines instead of drawing them, so the caller can verify the layout
+// used the selected font face before anything reaches the render target
 class OutlineTextRenderer : public IDWriteTextRenderer {
-public:
-    using UnderlineDrawCB = std::function<void(const DWRITE_UNDERLINE* underline)>;
 public:
     OutlineTextRenderer(float horizontal_scale,
                         float vertical_scale,
-                        bool draw_outline_stroke,
-                        float stroke_width,
-                        ComPtr<ID2D1StrokeStyle> stroke_style,
+                        ComPtr<IDWriteFontFace> expected_fontface,
                         ComPtr<ID2D1Factory> d2d_factory,
-                        ComPtr<ID2D1RenderTarget> render_target,
-                        ComPtr<ID2D1SolidColorBrush> fill_brush,
-                        ComPtr<ID2D1SolidColorBrush> outline_brush,
-                        UnderlineDrawCB underline_draw_cb)
+                        ComPtr<ID2D1RenderTarget> render_target)
         : horizontal_scale_(horizontal_scale),
           vertical_scale_(vertical_scale),
-          draw_outline_stroke_(draw_outline_stroke),
-          stroke_width_(stroke_width),
-          stroke_style_(std::move(stroke_style)),
+          expected_fontface_(std::move(expected_fontface)),
           d2d_factory_(std::move(d2d_factory)),
-          render_target_(std::move(render_target)),
-          fill_brush_(std::move(fill_brush)),
-          outline_brush_(std::move(outline_brush)),
-          underline_draw_cb_(std::move(underline_draw_cb)) {}
+          render_target_(std::move(render_target)) {}
 
     virtual ~OutlineTextRenderer() = default;
+
+    [[nodiscard]]
+    bool HasRejectedGlyphRun() const {
+        return rejected_;
+    }
+
+    [[nodiscard]]
+    const std::vector<ComPtr<ID2D1TransformedGeometry>>& GetGeometries() const {
+        return geometries_;
+    }
+
+    [[nodiscard]]
+    const std::vector<CollectedUnderline>& GetUnderlines() const {
+        return underlines_;
+    }
 
     IFACEMETHOD(IsPixelSnappingDisabled)(void* client_drawing_context, BOOL* is_disabled) {
         *is_disabled = FALSE;
@@ -82,6 +143,20 @@ public:
                               DWRITE_GLYPH_RUN const* glyph_run,
                               DWRITE_GLYPH_RUN_DESCRIPTION const* glyph_run_description,
                               IUnknown* client_drawing_effect) {
+        if (!glyph_run || glyph_run->glyphCount == 0 || !glyph_run->glyphIndices) {
+            return S_OK;
+        }
+        if (!IsSameFontFace(glyph_run->fontFace, expected_fontface_.Get())) {
+            rejected_ = true;
+            return S_OK;
+        }
+        for (UINT32 i = 0; i < glyph_run->glyphCount; i++) {
+            if (glyph_run->glyphIndices[i] == 0) {
+                rejected_ = true;
+                return S_OK;
+            }
+        }
+
         ComPtr<ID2D1PathGeometry> path_geometry;
         HRESULT hr = d2d_factory_->CreatePathGeometry(&path_geometry);
         if (FAILED(hr))
@@ -120,14 +195,7 @@ public:
         if (FAILED(hr))
             return hr;
 
-        if (draw_outline_stroke_) {
-            render_target_->DrawGeometry(transformed_geometry.Get(),
-                                         outline_brush_.Get(),
-                                         stroke_width_,
-                                         stroke_style_.Get());
-        }
-        render_target_->FillGeometry(transformed_geometry.Get(), fill_brush_.Get());
-
+        geometries_.push_back(std::move(transformed_geometry));
         return S_OK;
     }
 
@@ -136,7 +204,7 @@ public:
                                float baseline_origin_y,
                                DWRITE_UNDERLINE const* underline,
                                IUnknown* client_drawing_effect) {
-        underline_draw_cb_(underline);
+        underlines_.push_back(CollectedUnderline{*underline, baseline_origin_y});
         return S_OK;
     }
 
@@ -188,14 +256,12 @@ private:
     unsigned long ref_count_ = 0;
     float horizontal_scale_ = 1.0f;
     float vertical_scale_ = 1.0f;
-    bool draw_outline_stroke_ = false;
-    float stroke_width_ = 0.0f;
-    ComPtr<ID2D1StrokeStyle> stroke_style_;
+    ComPtr<IDWriteFontFace> expected_fontface_;
     ComPtr<ID2D1Factory> d2d_factory_;
     ComPtr<ID2D1RenderTarget> render_target_;
-    ComPtr<ID2D1SolidColorBrush> fill_brush_;
-    ComPtr<ID2D1SolidColorBrush> outline_brush_;
-    UnderlineDrawCB underline_draw_cb_;
+    bool rejected_ = false;
+    std::vector<ComPtr<ID2D1TransformedGeometry>> geometries_;
+    std::vector<CollectedUnderline> underlines_;
 };
 
 
@@ -259,6 +325,15 @@ bool TextRendererDirectWrite::Initialize() {
         return false;
     }
 
+    // An empty font fallback stops IDWriteTextLayout from substituting another font (Windows 8.1+)
+    ComPtr<IDWriteFactory2> dwrite_factory2;
+    if (SUCCEEDED(dwrite_factory_.As(&dwrite_factory2)) && dwrite_factory2) {
+        ComPtr<IDWriteFontFallbackBuilder> fallback_builder;
+        if (SUCCEEDED(dwrite_factory2->CreateFontFallbackBuilder(&fallback_builder))) {
+            fallback_builder->CreateFontFallback(&no_fallback_);
+        }
+    }
+
     return true;
 }
 
@@ -285,13 +360,14 @@ bool TextRendererDirectWrite::SetFontFamily(const std::vector<std::string>& font
 }
 
 void TextRendererDirectWrite::ResetFontFaces() {
-    main_face_index_ = 0;
-    main_faceinfo_.reset();
-    fallback_faceinfo_.reset();
-    main_text_format_.Reset();
-    fallback_text_format_.Reset();
-    main_text_format_pixel_height_ = 0;
-    fallback_text_format_pixel_height_ = 0;
+    font_slots_.clear();
+    system_fallback_slots_.clear();
+    main_slot_index_.reset();
+    main_load_error_ = FontProviderError::kFontNotFound;
+    missing_codepoints_.clear();
+    fallback_codepoint_cache_.Clear();
+    next_fallback_slot_id_ = 1;
+    fallback_lru_counter_ = 0;
 }
 
 void TextRendererDirectWrite::SetReplaceMSZHalfWidthGlyph(bool replace) {
@@ -307,7 +383,7 @@ public:
     ComPtr<ID2D1RenderTarget> d2d_render_target;
 };
 
-auto TextRendererDirectWrite::BeginDraw(Bitmap& target_bmp) -> TextRenderContext {
+auto TextRendererDirectWrite::BeginDraw(Bitmap& target_bmp) -> std::optional<TextRenderContext> {
     auto priv = std::make_unique<TextRenderContextPrivateDirectWrite>();
     // Create WIC bitmap
     HRESULT hr = wic_factory_->CreateBitmap(static_cast<UINT>(target_bmp.width()),
@@ -317,14 +393,14 @@ auto TextRendererDirectWrite::BeginDraw(Bitmap& target_bmp) -> TextRenderContext
                                             &priv->wic_bitmap);
     if (FAILED(hr)) {
         log_->e("TextRendererDirectWrite: Allocate IWICBitmap failed");
-        return TextRenderContext(target_bmp);
+        return std::nullopt;
     }
 
     // Create WIC-target Direct2D render target
     priv->d2d_render_target = CreateWICRenderTarget(priv->wic_bitmap.Get());
     if (!priv->d2d_render_target) {
         log_->e("TextRendererDirectWrite: Create WIC ID2D1RenderTarget failed");
-        return TextRenderContext(target_bmp);
+        return std::nullopt;
     }
 
     priv->d2d_render_target->BeginDraw();
@@ -337,18 +413,25 @@ auto TextRendererDirectWrite::BeginDraw(Bitmap& target_bmp) -> TextRenderContext
 
 void TextRendererDirectWrite::EndDraw(TextRenderContext& context) {
     auto priv = static_cast<TextRenderContextPrivateDirectWrite*>(context.GetPrivate());
-
-    HRESULT hr = priv->d2d_render_target->EndDraw();
-    if (FAILED(hr)) {
-        log_->e("TextRendererDirectWrite: ID2D1RenderTarget::EndDraw() returned error");
+    if (!priv) {
+        return;
     }
-    priv->d2d_render_target.Reset();
 
-    bool result = BlendWICBitmapToBitmap(priv->wic_bitmap.Get(), context.GetBitmap(), 0, 0);
-    if (!result) {
-        log_->e("TextRendererDirectWrite: BlendWICBitmapToBitmap() failed");
+    if (priv->d2d_render_target) {
+        HRESULT hr = priv->d2d_render_target->EndDraw();
+        if (FAILED(hr)) {
+            log_->e("TextRendererDirectWrite: ID2D1RenderTarget::EndDraw() returned error");
+        }
+        priv->d2d_render_target.Reset();
     }
-    priv->wic_bitmap.Reset();
+
+    if (priv->wic_bitmap) {
+        bool result = BlendWICBitmapToBitmap(priv->wic_bitmap.Get(), context.GetBitmap(), 0, 0);
+        if (!result) {
+            log_->e("TextRendererDirectWrite: BlendWICBitmapToBitmap() failed");
+        }
+        priv->wic_bitmap.Reset();
+    }
 }
 
 auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target_x, int target_y,
@@ -356,7 +439,8 @@ auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target
                                        float stroke_width, int char_width, int char_height, float aspect_ratio,
                                        std::optional<UnderlineInfo> underline_info,
                                        TextRenderFallbackPolicy fallback_policy) -> TextRenderStatus {
-    if (!render_ctx.GetPrivate()) {
+    auto render_ctx_priv = static_cast<TextRenderContextPrivateDirectWrite*>(render_ctx.GetPrivate());
+    if (!render_ctx_priv || !render_ctx_priv->d2d_render_target) {
         log_->e("TextRendererDirectWrite: Invalid TextRenderContext, BeginDraw() failed or not called");
         return TextRenderStatus::kOtherError;
     }
@@ -371,82 +455,127 @@ auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target
         return TextRenderStatus::kOK;
     }
 
-    // Load main font if not loaded
-    if (!main_faceinfo_) {
-        auto result = LoadDWriteFont();
-        if (result.is_err()) {
-            log_->e("TextRendererDirectWrite: Cannot find valid font");
-            return FontProviderErrorToStatus(result.error());
-        }
-        auto& pair = result.value();
-        main_faceinfo_ = std::move(pair.first);
-        main_face_index_ = pair.second;
-    }
-
-    // Setup IDWriteTextFormat for main font
-    if (!main_text_format_ || char_height != main_text_format_pixel_height_) {
-        main_text_format_pixel_height_ = char_height;
-        main_text_format_ = CreateDWriteTextFormat(main_faceinfo_.value(), char_height);
-        if (!main_text_format_) {
-            log_->e("TextRendererDirectWrite: Create IDWriteTextFormat failed");
-            return TextRenderStatus::kOtherError;
-        }
-    }
-
-    FontfaceInfo* face_info = &main_faceinfo_.value();
-    IDWriteTextFormat* text_format = main_text_format_.Get();
-
-    // If codepoint was not found in main font, load fallback font
-    if (!FontfaceHasCharacter(main_faceinfo_.value(), ucs4)) {
-        log_->w("TextRendererDirectWrite: Main font %s doesn't contain U+%04X",
-                main_faceinfo_.value().family_name.c_str(), ucs4);
-
-        if (fallback_policy == TextRenderFallbackPolicy::kFailOnCodePointNotFound) {
-            return TextRenderStatus::kCodePointNotFound;
-        }
-
-        if (main_face_index_ + 1 >= font_family_.size()) {
-            // Fallback fonts not available
-            return TextRenderStatus::kCodePointNotFound;
-        }
-
-        bool reset_fallback_text_format = false;
-        // Check fallback faceinfo
-        if (!fallback_faceinfo_ || !FontfaceHasCharacter(fallback_faceinfo_.value(), ucs4)) {
-            // Fallback font not loaded, or doesn't contain required codepoint
-            auto result = LoadDWriteFont(ucs4, main_face_index_ + 1);
-            if (result.is_err()) {
-                log_->e("TextRendererDirectWrite: Cannot find available fallback font for U+%04X", ucs4);
-                return FontProviderErrorToStatus(result.error());
-            }
-            auto& pair = result.value();
-            fallback_faceinfo_ = std::move(pair.first);
-            reset_fallback_text_format = true;
-        }
-
-        // Setup IDWriteTextFormat for fallback font
-        if (!fallback_text_format_ ||
-            char_height != fallback_text_format_pixel_height_ ||
-            reset_fallback_text_format) {
-            fallback_text_format_pixel_height_ = char_height;
-            fallback_text_format_ = CreateDWriteTextFormat(fallback_faceinfo_.value(), char_height);
-            if (!fallback_text_format_) {
-                log_->e("TextRendererDirectWrite: Create fallback IDWriteTextFormat failed");
-                return TextRenderStatus::kOtherError;
-            }
-        }
-
-        face_info = &fallback_faceinfo_.value();
-        text_format = fallback_text_format_.Get();
+    if (auto err = EnsureMainSlot()) {
+        log_->e("TextRendererDirectWrite: Cannot find valid font");
+        return FontProviderErrorToStatus(*err);
     }
 
     std::u16string wide_char;
     utf::UTF16AppendCodePoint(wide_char, ucs4);
 
+    auto try_slot = [&](FontSlot& slot) -> TextRenderStatus {
+        return TryDrawCharWithSlot(render_ctx, slot, wide_char, target_x, target_y, ucs4, style, color, stroke_color,
+                                   stroke_width, char_width, char_height, aspect_ratio, underline_info);
+    };
+
+    FontSlot& main_slot = font_slots_[*main_slot_index_];
+    if (FontfaceHasCharacter(main_slot.faceinfo, ucs4)) {
+        TextRenderStatus status = try_slot(main_slot);
+        if (status != TextRenderStatus::kCodePointNotFound) {
+            return status;
+        }
+    }
+
+    if (fallback_policy == TextRenderFallbackPolicy::kFailOnCodePointNotFound) {
+        return TextRenderStatus::kCodePointNotFound;
+    }
+
+    if (missing_codepoints_.find(ucs4) != missing_codepoints_.end()) {
+        return TextRenderStatus::kCodePointNotFound;
+    }
+
+    // Try fallback fonts in configured font-family list
+    for (size_t i = *main_slot_index_ + 1; i < font_slots_.size(); i++) {
+        FontSlot& slot = font_slots_[i];
+        if (slot.state == SlotState::kUnavailable) {
+            continue;
+        }
+        if (slot.state == SlotState::kUnloaded) {
+            LoadSlot(i);
+            if (slot.state != SlotState::kLoaded) {
+                continue;
+            }
+        }
+        if (!FontfaceHasCharacter(slot.faceinfo, ucs4)) {
+            continue;
+        }
+
+        TextRenderStatus status = try_slot(slot);
+        if (status != TextRenderStatus::kCodePointNotFound) {
+            return status;
+        }
+    }
+
+    // Try system fallback, if allowed by fallback policy
+    if (fallback_policy == TextRenderFallbackPolicy::kAutoFallback && !unicode::IsPrivateUseArea(ucs4)) {
+        if (auto cached_slot_id = fallback_codepoint_cache_.Find(ucs4)) {
+            if (FontSlot* cached = FindSystemFallbackSlotById(*cached_slot_id)) {
+                if (FontfaceHasCharacter(cached->faceinfo, ucs4)) {
+                    TextRenderStatus status = try_slot(*cached);
+                    if (status == TextRenderStatus::kOK) {
+                        cached->last_used = ++fallback_lru_counter_;
+                        return TextRenderStatus::kOK;
+                    }
+                    if (status != TextRenderStatus::kCodePointNotFound) {
+                        return status;
+                    }
+                }
+            }
+        }
+
+        auto lookup = LoadSystemFallbackSlot(ucs4, font_family_[*main_slot_index_]);
+        if (lookup.is_ok()) {
+            FontSlot* existing = lookup.value().existing_slot;
+            FontSlot& target_slot = existing ? *existing : lookup.value().new_slot;
+            TextRenderStatus status = try_slot(target_slot);
+            if (status == TextRenderStatus::kOK) {
+                uint32_t slot_id = 0;
+                if (existing) {
+                    existing->last_used = ++fallback_lru_counter_;
+                    slot_id = existing->slot_id;
+                } else {
+                    slot_id = CacheSystemFallbackSlot(std::move(lookup.value().new_slot));
+                }
+                fallback_codepoint_cache_.Insert(ucs4, slot_id);
+                return TextRenderStatus::kOK;
+            }
+            if (status != TextRenderStatus::kCodePointNotFound) {
+                return status;
+            }
+        } else if (lookup.error() != TextRenderStatus::kCodePointNotFound) {
+            log_->e("TextRendererDirectWrite: System fallback lookup for U+%04X failed", ucs4);
+            return lookup.error();
+        }
+    }
+
+    // A font-family-only miss may still be served by system fallback later, so don't cache it,
+    // unless it is a PUA codepoint which system fallback never handles
+    if (fallback_policy == TextRenderFallbackPolicy::kAutoFallback || unicode::IsPrivateUseArea(ucs4)) {
+        missing_codepoints_.insert(ucs4);
+        log_->e("TextRendererDirectWrite: Cannot find available fallback font for U+%04X", ucs4);
+    }
+    return TextRenderStatus::kCodePointNotFound;
+}
+
+auto TextRendererDirectWrite::TryDrawCharWithSlot(TextRenderContext& render_ctx, FontSlot& slot,
+                                                  std::u16string_view wide_char, int target_x, int target_y,
+                                                  uint32_t ucs4, CharStyle style, ColorRGBA color,
+                                                  ColorRGBA stroke_color, float stroke_width, int char_width,
+                                                  int char_height, float aspect_ratio,
+                                                  std::optional<UnderlineInfo> underline_info) -> TextRenderStatus {
+    IDWriteTextFormat* text_format = EnsureTextFormat(slot, char_height);
+    if (!text_format) {
+        log_->e("TextRendererDirectWrite: Create IDWriteTextFormat failed");
+        return TextRenderStatus::kOtherError;
+    }
+
+    FontfaceInfo* face_info = &slot.faceinfo;
+    UINT32 text_length = static_cast<UINT32>(wide_char.length());
+
     // Create DirectWrite TextLayout
     ComPtr<IDWriteTextLayout> text_layout;
-    HRESULT hr = dwrite_factory_->CreateTextLayout(reinterpret_cast<WCHAR*>(wide_char.data()),
-                                                   static_cast<UINT32>(wide_char.length()),
+    HRESULT hr = dwrite_factory_->CreateTextLayout(reinterpret_cast<const WCHAR*>(wide_char.data()),
+                                                   text_length,
                                                    text_format, 16384.0f, 16384.0f, &text_layout);
     if (FAILED(hr) || !text_layout) {
         log_->e("TextRendererDirectWrite: Create IDWriteTextLayout failed");
@@ -455,16 +584,33 @@ auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target
 
     // Set underline property if required
     if (style & CharStyle::kCharStyleUnderline) {
-        text_layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{0, 1});
+        text_layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{0, text_length});
     }
 
     // Get font's metrics
     auto face_info_priv = static_cast<FontfaceInfoPrivateDirectWrite*>(face_info->provider_priv.get());
     DWRITE_FONT_METRICS font_metrics = {0};
     face_info_priv->font->GetMetrics(&font_metrics);
-    int ascent = MulDiv(font_metrics.ascent, char_height, font_metrics.designUnitsPerEm);
-    [[maybe_unused]]
-    int descent = MulDiv(font_metrics.descent, char_height, font_metrics.designUnitsPerEm);
+    double em_size = static_cast<double>(char_height) * face_info_priv->scale;
+    int ascent = static_cast<int>(std::lround(font_metrics.ascent * em_size / font_metrics.designUnitsPerEm));
+
+    if (!slot.icf_resolved) {
+        slot.icf_bounds = CalculateICFInkBounds(face_info_priv->fontface.Get());
+        slot.icf_resolved = true;
+    }
+
+    // Baseline from the top of the character box: center the ICF ink like TextRendererFreetype,
+    // or ascent + descent without lineGap for fonts lacking ideographic and kana glyphs
+    int baseline = 0;
+    if (slot.icf_bounds) {
+        double pixels_per_unit = em_size / font_metrics.designUnitsPerEm;
+        int icf_top = static_cast<int>(std::ceil(slot.icf_bounds->top * pixels_per_unit));
+        int icf_bottom = static_cast<int>(std::floor(slot.icf_bounds->bottom * pixels_per_unit));
+        baseline = (char_height - (icf_top - icf_bottom)) / 2 + icf_top;
+    } else {
+        int descent = static_cast<int>(std::lround(font_metrics.descent * em_size / font_metrics.designUnitsPerEm));
+        baseline = (char_height - (ascent + descent)) / 2 + ascent;
+    }
 
     bool is_requesting_halfwidth = floating::AlmostEquals(aspect_ratio, 0.5f, 0.05f);
     bool needless_horizontal_scaling = is_requesting_halfwidth && unicode::IsHalfwidthCharacter(ucs4);
@@ -497,7 +643,7 @@ auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target
         DWRITE_FONT_FEATURE feature = {DWRITE_FONT_FEATURE_TAG_HALF_WIDTH, 1};
         if (SUCCEEDED(dwrite_factory_->CreateTypography(&typography)) &&
             SUCCEEDED(typography->AddFontFeature(feature)) &&
-            SUCCEEDED(text_layout->SetTypography(typography.Get(), DWRITE_TEXT_RANGE{0, 1}))) {
+            SUCCEEDED(text_layout->SetTypography(typography.Get(), DWRITE_TEXT_RANGE{0, text_length}))) {
             hr = text_layout->GetMetrics(&metrics);
             if (FAILED(hr)) {
                 log_->e("TextRendererDirectWrite: GetMetrics() failed");
@@ -509,7 +655,7 @@ auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target
                 horizontal_scale = 1.0f;
             } else {
                 if (SUCCEEDED(dwrite_factory_->CreateTypography(&typography))) {
-                    text_layout->SetTypography(typography.Get(), DWRITE_TEXT_RANGE{0, 1});
+                    text_layout->SetTypography(typography.Get(), DWRITE_TEXT_RANGE{0, text_length});
                 }
             }
         }
@@ -525,19 +671,43 @@ auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target
     // Adjust x coordinate for reserve spaces
     target_x -= margin_x;
 
-    // Adjust target_y based on actual text bitmap height
-    int y_adjust = (char_height - charbox_height) / 2;
-    target_y += y_adjust;
+    DWRITE_LINE_METRICS line_metrics = {0};
+    UINT32 line_count = 0;
+    hr = text_layout->GetLineMetrics(&line_metrics, 1, &line_count);
+    if (FAILED(hr) || line_count == 0) {
+        log_->e("TextRendererDirectWrite: GetLineMetrics() failed");
+        return TextRenderStatus::kOtherError;
+    }
+    // DirectWrite places the baseline at line_metrics.baseline below the layout origin
+    float origin_y = static_cast<float>(target_y + baseline) - line_metrics.baseline;
 
     auto render_ctx_priv = static_cast<TextRenderContextPrivateDirectWrite*>(render_ctx.GetPrivate());
     Bitmap& target_bmp = render_ctx.GetBitmap();
     ID2D1RenderTarget* render_target = render_ctx_priv->d2d_render_target.Get();
 
-    auto underline_callback = [&](const DWRITE_UNDERLINE* underline) -> void {
+    ComPtr<OutlineTextRenderer> outline_text_renderer(new OutlineTextRenderer(
+        horizontal_scale, 1.0f, face_info_priv->fontface, d2d_factory_, render_target));
+
+    hr = text_layout->Draw(nullptr,
+                           outline_text_renderer.Get(),
+                           static_cast<float>(target_x + margin_x),
+                           origin_y);
+    if (FAILED(hr)) {
+        log_->e("TextRendererDirectWrite: IDWriteTextLayout::Draw() failed");
+        return TextRenderStatus::kOtherError;
+    }
+
+    if (outline_text_renderer->HasRejectedGlyphRun() || outline_text_renderer->GetGeometries().empty()) {
+        log_->w("TextRendererDirectWrite: Rejected glyph run for U+%04X from %s",
+                ucs4, face_info->family_name.c_str());
+        return TextRenderStatus::kCodePointNotFound;
+    }
+
+    auto underline_callback = [&](const DWRITE_UNDERLINE* underline, float baseline_y) -> void {
         if (!underline_info)
             return;
 
-        int underline_y = target_y + ascent + static_cast<int>(underline->offset);
+        int underline_y = static_cast<int>(std::lround(baseline_y + underline->offset));
         Rect underline_rect(underline_info->start_x,
                             underline_y,
                             underline_info->start_x + underline_info->width,
@@ -558,48 +728,225 @@ auto TextRendererDirectWrite::DrawChar(TextRenderContext& render_ctx, int target
     ComPtr<ID2D1SolidColorBrush> outline_brush;
     render_target->CreateSolidColorBrush(RGBAToD2DColor(stroke_color), &outline_brush);
 
-    ComPtr<OutlineTextRenderer> outline_text_renderer(new OutlineTextRenderer(
-        horizontal_scale, 1.0f, style & CharStyle::kCharStyleStroke, stroke_width * 2,
-        stroke_style_, d2d_factory_, render_target, fill_brush, outline_brush, underline_callback));
+    bool draw_outline_stroke = style & CharStyle::kCharStyleStroke;
+    for (const auto& geometry : outline_text_renderer->GetGeometries()) {
+        if (draw_outline_stroke) {
+            render_target->DrawGeometry(geometry.Get(), outline_brush.Get(), stroke_width * 2, stroke_style_.Get());
+        }
+        render_target->FillGeometry(geometry.Get(), fill_brush.Get());
+    }
 
-    text_layout->Draw(nullptr,
-                      outline_text_renderer.Get(),
-                      static_cast<float>(target_x + margin_x),
-                      static_cast<float>(target_y + margin_y));
+    for (const CollectedUnderline& underline : outline_text_renderer->GetUnderlines()) {
+        underline_callback(&underline.underline, underline.baseline_origin_y);
+    }
 
     return TextRenderStatus::kOK;
 }
 
-auto TextRendererDirectWrite::LoadDWriteFont(std::optional<uint32_t> codepoint,
-                                             std::optional<size_t> begin_index)
-    -> Result<std::pair<FontfaceInfo, size_t>, FontProviderError> {
-    if (begin_index && begin_index.value() >= font_family_.size()) {
-        return Err(FontProviderError::kFontNotFound);
+bool TextRendererDirectWrite::MatchesFontInfo(const FontSlot& existing,
+                                              const FontfaceInfo& info,
+                                              bool compare_scale) {
+    if (existing.state != SlotState::kLoaded) {
+        return false;
     }
 
-    // begin_index is optional
-    size_t font_index = begin_index.value_or(0);
-
-    const std::string& font_name = font_family_[font_index];
-    auto result = font_provider_.GetFontFace(font_name, codepoint);
-
-    while (result.is_err() && font_index + 1 < font_family_.size()) {
-        // Find next suitable font
-        font_index++;
-        result = font_provider_.GetFontFace(font_family_[font_index], codepoint);
+    bool same_font = false;
+    if (!info.filename.empty() && !existing.faceinfo.filename.empty()) {
+        same_font = (info.filename == existing.faceinfo.filename && info.face_index == existing.faceinfo.face_index);
+    } else if (!info.postscript_name.empty() && !existing.faceinfo.postscript_name.empty()) {
+        same_font = (info.postscript_name == existing.faceinfo.postscript_name);
+    } else if (!info.family_name.empty() && !existing.faceinfo.family_name.empty()) {
+        same_font = (info.family_name == existing.faceinfo.family_name && info.face_index == existing.faceinfo.face_index);
     }
+    if (!same_font) {
+        return false;
+    }
+
+    if (compare_scale) {
+        // EnsureTextFormat() bakes char_height * scale into IDWriteTextFormat, so only reuse
+        // a fallback slot when the provider's suggested scale also matches.
+        auto existing_priv = static_cast<const FontfaceInfoPrivateDirectWrite*>(existing.faceinfo.provider_priv.get());
+        auto info_priv = static_cast<const FontfaceInfoPrivateDirectWrite*>(info.provider_priv.get());
+        float existing_scale = existing_priv ? existing_priv->scale : 1.0f;
+        float info_scale = info_priv ? info_priv->scale : 1.0f;
+        if (!floating::AlmostEquals(existing_scale, info_scale, 1e-4f)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool TextRendererDirectWrite::MatchesConfiguredSlot(const FontfaceInfo& info) const {
+    for (const auto& existing : font_slots_) {
+        if (MatchesFontInfo(existing, info, false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto TextRendererDirectWrite::FindSystemFallbackSlotById(uint32_t slot_id) -> FontSlot* {
+    if (slot_id == 0) {
+        return nullptr;
+    }
+    for (auto& slot : system_fallback_slots_) {
+        if (slot.state == SlotState::kLoaded && slot.slot_id == slot_id) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+auto TextRendererDirectWrite::FindSystemFallbackSlot(const FontfaceInfo& info) -> FontSlot* {
+    for (auto& slot : system_fallback_slots_) {
+        if (MatchesFontInfo(slot, info, true)) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+auto TextRendererDirectWrite::LoadSlot(size_t slot_index) -> std::optional<FontProviderError> {
+    FontSlot& slot = font_slots_[slot_index];
+    if (slot.state != SlotState::kUnloaded) {
+        return std::nullopt;
+    }
+
+    auto result = font_provider_.GetFontFace(font_family_[slot_index]);
     if (result.is_err()) {
-        // Not found, return Err Result
-        return Err(result.error());
+        slot.state = SlotState::kUnavailable;
+        return result.error();
     }
 
     FontfaceInfo& info = result.value();
     if (info.provider_type != FontProviderType::kDirectWrite) {
         log_->e("TextRendererDirectWrite: Font provider must be FontProviderDirectWrite");
-        return Err(FontProviderError::kOtherError);
+        slot.state = SlotState::kUnavailable;
+        return FontProviderError::kOtherError;
     }
 
-    return Ok(std::make_pair(std::move(info), font_index));
+    auto priv = static_cast<FontfaceInfoPrivateDirectWrite*>(info.provider_priv.get());
+    if (!priv || !priv->font || !priv->fontface) {
+        slot.state = SlotState::kUnavailable;
+        return FontProviderError::kFontNotFound;
+    }
+
+    if (MatchesConfiguredSlot(info)) {
+        slot.state = SlotState::kUnavailable;
+        return std::nullopt;
+    }
+
+    slot.faceinfo = std::move(info);
+    slot.state = SlotState::kLoaded;
+    return std::nullopt;
+}
+
+auto TextRendererDirectWrite::EnsureMainSlot() -> std::optional<FontProviderError> {
+    if (font_family_.empty()) {
+        return FontProviderError::kFontNotFound;
+    }
+
+    if (main_slot_index_) {
+        return std::nullopt;
+    }
+
+    if (font_slots_.empty()) {
+        font_slots_.resize(font_family_.size());
+    }
+
+    for (size_t i = 0; i < font_slots_.size(); i++) {
+        if (font_slots_[i].state == SlotState::kUnavailable) {
+            continue;
+        }
+        if (auto err = LoadSlot(i)) {
+            main_load_error_ = *err;
+        }
+        if (font_slots_[i].state == SlotState::kLoaded) {
+            main_slot_index_ = i;
+            return std::nullopt;
+        }
+    }
+
+    return main_load_error_;
+}
+
+auto TextRendererDirectWrite::LoadSystemFallbackSlot(uint32_t ucs4, std::string_view base_family_name)
+    -> Result<SystemFallbackLookup, TextRenderStatus> {
+    if (unicode::IsPrivateUseArea(ucs4)) {
+        return Err(TextRenderStatus::kCodePointNotFound);
+    }
+
+    auto result = font_provider_.GetFallbackFontFace(ucs4, base_family_name);
+    if (result.is_err()) {
+        return Err(result.error() == FontProviderError::kOtherError ? TextRenderStatus::kOtherError
+                                                                     : TextRenderStatus::kCodePointNotFound);
+    }
+
+    FontfaceInfo& info = result.value();
+    if (info.provider_type != FontProviderType::kDirectWrite) {
+        return Err(TextRenderStatus::kOtherError);
+    }
+
+    auto priv = static_cast<FontfaceInfoPrivateDirectWrite*>(info.provider_priv.get());
+    if (!priv || !priv->font || !priv->fontface || !FontfaceHasCharacter(info, ucs4)) {
+        return Err(TextRenderStatus::kCodePointNotFound);
+    }
+
+    // Every configured slot in font_slots_ was already checked (or rejected by OutlineTextRenderer);
+    // reject any duplicate so font_slots_ and system_fallback_slots_ stay disjoint.
+    if (MatchesConfiguredSlot(info)) {
+        return Err(TextRenderStatus::kCodePointNotFound);
+    }
+
+    SystemFallbackLookup lookup;
+    if (FontSlot* existing = FindSystemFallbackSlot(info); existing && FontfaceHasCharacter(existing->faceinfo, ucs4)) {
+        lookup.existing_slot = existing;
+        return Ok(std::move(lookup));
+    }
+
+    lookup.new_slot.faceinfo = std::move(info);
+    lookup.new_slot.state = SlotState::kLoaded;
+    return Ok(std::move(lookup));
+}
+
+uint32_t TextRendererDirectWrite::CacheSystemFallbackSlot(FontSlot&& slot) {
+    uint32_t slot_id = next_fallback_slot_id_++;
+    if (next_fallback_slot_id_ == 0) {
+        next_fallback_slot_id_ = 1;
+    }
+    slot.slot_id = slot_id;
+    slot.last_used = ++fallback_lru_counter_;
+
+    static constexpr size_t kMaxSystemFallbackSlots = 16;
+    if (system_fallback_slots_.size() >= kMaxSystemFallbackSlots) {
+        auto victim = system_fallback_slots_.begin();
+        for (auto it = victim + 1; it != system_fallback_slots_.end(); ++it) {
+            if (it->last_used < victim->last_used) {
+                victim = it;
+            }
+        }
+        fallback_codepoint_cache_.InvalidateSlot(victim->slot_id);
+        *victim = std::move(slot);
+        return victim->slot_id;
+    }
+
+    system_fallback_slots_.push_back(std::move(slot));
+    return system_fallback_slots_.back().slot_id;
+}
+
+auto TextRendererDirectWrite::EnsureTextFormat(FontSlot& slot, int char_height) -> IDWriteTextFormat* {
+    if (!slot.text_format || slot.pixel_height != char_height) {
+        auto priv = static_cast<FontfaceInfoPrivateDirectWrite*>(slot.faceinfo.provider_priv.get());
+        float scale = priv ? priv->scale : 1.0f;
+        slot.text_format = CreateDWriteTextFormat(slot.faceinfo, static_cast<float>(char_height) * scale);
+        if (!slot.text_format) {
+            slot.pixel_height = 0;
+            return nullptr;
+        }
+        slot.pixel_height = char_height;
+    }
+    return slot.text_format.Get();
 }
 
 static const wchar_t* ISO6392ToWindowsLocaleName(uint32_t iso6392_language_code) {
@@ -616,22 +963,47 @@ static const wchar_t* ISO6392ToWindowsLocaleName(uint32_t iso6392_language_code)
     }
 }
 
-auto TextRendererDirectWrite::CreateDWriteTextFormat(FontfaceInfo& face_info, int font_size)
+auto TextRendererDirectWrite::CreateDWriteTextFormat(FontfaceInfo& face_info, float font_size)
     -> ComPtr<IDWriteTextFormat> {
     ComPtr<IDWriteTextFormat> text_format;
     std::wstring font_family_name = wchar::UTF8ToWideString(face_info.family_name);
 
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
+    // Resolve the family name in the collection the selected font belongs to
+    ComPtr<IDWriteFontCollection> font_collection;
+    if (auto priv = static_cast<FontfaceInfoPrivateDirectWrite*>(face_info.provider_priv.get());
+        priv && priv->font) {
+        weight = priv->font->GetWeight();
+        style = priv->font->GetStyle();
+        stretch = priv->font->GetStretch();
+
+        ComPtr<IDWriteFontFamily> font_family;
+        if (SUCCEEDED(priv->font->GetFontFamily(&font_family)) && font_family) {
+            font_family->GetFontCollection(&font_collection);
+        }
+    }
+
     HRESULT hr = dwrite_factory_->CreateTextFormat(font_family_name.c_str(),
-                                                   nullptr,
-                                                   DWRITE_FONT_WEIGHT_NORMAL,
-                                                   DWRITE_FONT_STYLE_NORMAL,
-                                                   DWRITE_FONT_STRETCH_NORMAL,
-                                                   static_cast<float>(font_size),
+                                                   font_collection.Get(),
+                                                   weight,
+                                                   style,
+                                                   stretch,
+                                                   font_size,
                                                    ISO6392ToWindowsLocaleName(iso6392_language_code_),
                                                    &text_format);
     if (FAILED(hr) || !text_format) {
         log_->e("TextRendererDirectWrite: IDWriteFactory::CreateTextFormat() failed");
-        return nullptr;
+        text_format.Reset();
+        return text_format;
+    }
+
+    if (no_fallback_) {
+        ComPtr<IDWriteTextFormat1> text_format1;
+        if (SUCCEEDED(text_format.As(&text_format1)) && text_format1) {
+            text_format1->SetFontFallback(no_fallback_.Get());
+        }
     }
 
     text_format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -716,6 +1088,33 @@ bool TextRendererDirectWrite::FontfaceHasCharacter(FontfaceInfo& fontface, uint3
     HRESULT hr = face_info_priv->font->HasCharacter(ucs4, &ucs4_exists);
 
     return SUCCEEDED(hr) && ucs4_exists;
+}
+
+auto TextRendererDirectWrite::CalculateICFInkBounds(IDWriteFontFace* fontface) -> std::optional<ICFInkBounds> {
+    // Same Ideographic Character Face (ICF) estimation as TextRendererFreetype: the OpenType
+    // specification permits it when the BASE table, which is not parsed yet, provides no ICF values
+    static constexpr UINT32 kReferenceChars[] = {
+        0x6C38,  // CJK ideograph "eternity", the traditional reference glyph with all basic strokes
+        0x56FD,  // CJK ideograph "country", an enclosed glyph spanning the full ideographic face
+        0x3042,  // Hiragana letter A, for fonts with kana but no ideographs
+    };
+
+    for (UINT32 ch : kReferenceChars) {
+        UINT16 glyph_index = 0;
+        DWRITE_GLYPH_METRICS glyph_metrics = {0};
+        if (FAILED(fontface->GetGlyphIndices(&ch, 1, &glyph_index)) || glyph_index == 0 ||
+            FAILED(fontface->GetDesignGlyphMetrics(&glyph_index, 1, &glyph_metrics, FALSE))) {
+            continue;
+        }
+
+        int top = glyph_metrics.verticalOriginY - glyph_metrics.topSideBearing;
+        int bottom = glyph_metrics.verticalOriginY -
+                     (static_cast<int>(glyph_metrics.advanceHeight) - glyph_metrics.bottomSideBearing);
+        if (top > bottom) {
+            return ICFInkBounds{top, bottom};
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace aribcaption

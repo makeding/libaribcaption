@@ -21,7 +21,7 @@
 
 #include <cstdint>
 
-namespace unicode {
+namespace aribcaption::unicode {
 
 inline bool IsSpaceCharacter(uint32_t codepoint) {
     if (codepoint == 0x0009 || codepoint == 0x0020 ||
@@ -42,6 +42,12 @@ inline bool IsHalfwidthCharacter(uint32_t codepoint) {
     return false;
 }
 
-}  // namespace unicode
+inline bool IsPrivateUseArea(uint32_t codepoint) {
+    return (codepoint >= 0xE000 && codepoint <= 0xF8FF) ||
+           (codepoint >= 0xF0000 && codepoint <= 0xFFFFD) ||
+           (codepoint >= 0x100000 && codepoint <= 0x10FFFD);
+}
+
+}  // namespace aribcaption::unicode
 
 #endif  // ARIBCAPTION_UNICODE_HELPER_HPP

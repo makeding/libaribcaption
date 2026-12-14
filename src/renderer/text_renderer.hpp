@@ -44,8 +44,9 @@ enum class TextRenderStatus {
 };
 
 enum class TextRenderFallbackPolicy {
-    kAutoFallback,
-    kFailOnCodePointNotFound
+    kAutoFallback,             // main font -> font family list -> system fallback
+    kFontFamilyFallbackOnly,   // main font -> font family list, no system fallback
+    kFailOnCodePointNotFound   // main font only
 };
 
 class TextRenderContext {
@@ -95,7 +96,7 @@ public:
     virtual bool SetFontFamily(const std::vector<std::string>& font_family) = 0;
     virtual void SetReplaceMSZHalfWidthGlyph(bool replace);
     virtual void ClearEmbeddedFonts();
-    virtual auto BeginDraw(Bitmap& target_bmp) -> TextRenderContext = 0;
+    virtual auto BeginDraw(Bitmap& target_bmp) -> std::optional<TextRenderContext> = 0;
     virtual void EndDraw(TextRenderContext& context) = 0;
     virtual auto DrawChar(TextRenderContext& render_ctx, int x, int y,
                           uint32_t ucs4, CharStyle style, ColorRGBA color, ColorRGBA stroke_color,

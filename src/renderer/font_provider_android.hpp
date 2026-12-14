@@ -21,6 +21,9 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include "aribcaption/context.hpp"
 #include "base/logger.hpp"
@@ -66,12 +69,16 @@ public:
     FontProviderType GetType() override;
     bool Initialize() override;
     void SetLanguage(uint32_t iso6392_language_code) override;
-    auto GetFontFace(const std::string& font_name,
-                     std::optional<uint32_t> ucs4) -> Result<FontfaceInfo, FontProviderError> override;
+    auto GetFontFace(const std::string& font_name) -> Result<FontfaceInfo, FontProviderError> override;
+    auto GetFallbackFontFace(uint32_t ucs4, std::string_view base_family_name)
+        -> Result<FontfaceInfo, FontProviderError> override;
 private:
-    internal::FontFamily* FindFamilyByName(const char* name);
-    internal::FontFamily* FindFallbackFamilyByLanguageAndFallbackFor(const char* lang,
-                                                                     const char* fallback_for);
+    auto FontHasCodePoint(const std::string& full_path, int collection_index, uint32_t ucs4)
+        -> Result<bool, FontProviderError>;
+    internal::FontFamily* FindFamilyByName(std::string_view name);
+    internal::FontFamily* FindFallbackFamilyByLanguageAndFallbackFor(std::string_view lang,
+                                                                     std::string_view fallback_for);
+    bool IsFallbackGroupName(std::string_view name);
     bool ParseAndroidSystemFonts();
     bool ParseFontsXML(const char* xml_path);
     bool PrepareFontsForGingerbread();
@@ -94,6 +101,8 @@ private:
 
     std::string base_font_path_;
     std::vector<internal::FontFamily> font_families_;
+    // Cached sorted (start, end) Unicode ranges per "<path>#<collection_index>"
+    std::unordered_map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> cmap_cache_;
 
     uint32_t iso6392_language_code_ = 0;
 };

@@ -26,14 +26,17 @@
 #else
     #include <ApplicationServices/ApplicationServices.h>
 #endif
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include "aribcaption/context.hpp"
 #include "base/logger.hpp"
 #include "base/scoped_cfref.hpp"
 #include "renderer/bitmap.hpp"
+#include "renderer/fallback_codepoint_cache.hpp"
 #include "renderer/font_provider.hpp"
 #include "renderer/text_renderer.hpp"
 
@@ -47,7 +50,7 @@ public:
     bool Initialize() override;
     void SetLanguage(uint32_t iso6392_language_code) override;
     bool SetFontFamily(const std::vector<std::string>& font_family) override;
-    auto BeginDraw(Bitmap& target_bmp) -> TextRenderContext override;
+    auto BeginDraw(Bitmap& target_bmp) -> std::optional<TextRenderContext> override;
     void EndDraw(TextRenderContext& context) override;
     auto DrawChar(TextRenderContext& render_ctx, int x, int y,
                   uint32_t ucs4, CharStyle style, ColorRGBA color, ColorRGBA stroke_color,
@@ -55,9 +58,39 @@ public:
                   std::optional<UnderlineInfo> underline_info,
                   TextRenderFallbackPolicy fallback_policy) -> TextRenderStatus override;
 private:
-    auto LoadCTFont(std::optional<uint32_t> codepoint = std::nullopt,
-                    std::optional<size_t> begin_index = std::nullopt)
-                    -> Result<std::pair<ScopedCFRef<CTFontRef>, size_t>, FontProviderError>;
+    enum class SlotState {
+        kUnloaded,
+        kLoaded,
+        kUnavailable
+    };
+
+    struct FontSlot {
+        SlotState state = SlotState::kUnloaded;
+        ScopedCFRef<CTFontRef> ctfont;
+        ScopedCFRef<CTFontRef> ctfont_sized;
+        int pixel_height = 0;
+        std::string family_name;
+        std::string postscript_name;
+        uint32_t slot_id = 0;
+        uint64_t last_used = 0;
+    };
+private:
+    static bool MatchesFontIdentity(const FontSlot& slot,
+                                    const std::string& family_name,
+                                    const std::string& postscript_name);
+    bool MatchesConfiguredSlot(const std::string& family_name, const std::string& postscript_name) const;
+    FontSlot* FindSystemFallbackSlotById(uint32_t slot_id);
+    FontSlot* FindSystemFallbackSlot(const std::string& family_name, const std::string& postscript_name);
+    FontSlot* StoreSystemFallbackSlot(FontSlot&& slot);
+    auto LoadSlot(size_t slot_index) -> std::optional<FontProviderError>;
+    auto EnsureMainSlot() -> std::optional<FontProviderError>;
+    auto FindOrLoadSystemFallbackSlot(uint32_t ucs4,
+                                      std::string_view base_family_name,
+                                      const UniChar* utf16,
+                                      CFIndex codeunit_count,
+                                      int char_height,
+                                      CGGlyph* out_glyphs) -> Result<CTFontRef, TextRenderStatus>;
+    auto EnsureSizedCTFont(FontSlot& slot, int char_height) -> CTFontRef;
     void ResetFontFaces();
 private:
     static auto RGBAToCGColor(ColorRGBA rgba) -> ScopedCFRef<CGColorRef>;
@@ -70,16 +103,14 @@ private:
     uint32_t iso6392_language_code_ = 0;
     std::vector<std::string> font_family_;
 
-    size_t main_face_index_ = 0;
-
-    ScopedCFRef<CTFontRef> main_ctfont_;
-    ScopedCFRef<CTFontRef> fallback_ctfont_;
-
-    int main_ctfont_pixel_height_ = 0;
-    int fallback_ctfont_pixel_height_ = 0;
-
-    ScopedCFRef<CTFontRef> main_ctfont_sized_;
-    ScopedCFRef<CTFontRef> fallback_ctfont_sized_;
+    std::vector<FontSlot> font_slots_;
+    std::vector<FontSlot> system_fallback_slots_;
+    std::optional<size_t> main_slot_index_;
+    FontProviderError main_load_error_ = FontProviderError::kFontNotFound;
+    std::unordered_set<uint32_t> missing_codepoints_;
+    FallbackCodepointCache fallback_codepoint_cache_;
+    uint32_t next_fallback_slot_id_ = 1;
+    uint64_t fallback_lru_counter_ = 0;
 };
 
 }  // namespace aribcaption

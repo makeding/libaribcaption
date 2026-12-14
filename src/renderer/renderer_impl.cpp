@@ -405,7 +405,7 @@ RenderStatus RendererImpl::Render(int64_t pts, RenderResult& out_result) {
             out_result.images = prev_rendered_images_;
             return RenderStatus::kGotImageUnchanged;
         } else {
-            InvalidatePrevRenderedImages();
+            // Every region was skipped, keep the empty result cached to avoid re-rendering
             return RenderStatus::kNoImage;
         }
     }
@@ -497,6 +497,10 @@ RenderStatus RendererImpl::Render(int64_t pts, RenderResult& out_result) {
     prev_rendered_caption_duration_ = caption.wait_duration;
     prev_rendered_images_ = std::move(images);
 
+    if (prev_rendered_images_.empty()) {
+        return RenderStatus::kNoImage;
+    }
+
     out_result.pts = caption.pts;
     out_result.duration = caption.wait_duration;
     out_result.images = prev_rendered_images_;
@@ -559,7 +563,7 @@ bool RendererImpl::RenderB62Backgrounds(const StoredCaption& stored_caption,
 }
 
 Image RendererImpl::MergeImages(std::vector<Image>& images) {
-    if (images.empty()) return Image{};
+    assert(!images.empty());
 
     Rect rect(images[0].dst_x, images[0].dst_y, images[0].dst_x, images[0].dst_y);
 

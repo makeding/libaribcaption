@@ -98,7 +98,7 @@ function(import_embedded_freetype)
     include(FetchContent)
     FetchContent_Declare(freetype
         GIT_REPOSITORY https://github.com/freetype/freetype.git
-        GIT_TAG VER-2-14-3
+        GIT_TAG VER-2-15-0
         GIT_SHALLOW TRUE             # Get only target tag version
         GIT_PROGRESS TRUE            # Show download progress
         USES_TERMINAL_DOWNLOAD TRUE  # show download progress in ninja
@@ -267,6 +267,7 @@ if(NOT ARIBCC_NO_RENDERER)
         src/renderer/drcs_renderer.hpp
         src/renderer/enclosure_geometry.cpp
         src/renderer/enclosure_geometry.hpp
+        src/renderer/fallback_codepoint_cache.hpp
         src/renderer/font_provider.cpp
         src/renderer/font_provider.hpp
         $<$<BOOL:${ARIBCC_IS_ANDROID}>:src/renderer/font_provider_android.cpp>

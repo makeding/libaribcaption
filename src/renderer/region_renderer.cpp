@@ -130,7 +130,11 @@ auto RegionRenderer::RenderCaptionRegion(const CaptionRegion& region,
                   ScaleHeight(region.height, region.y),
                   PixelFormat::kRGBA8888);
     Canvas canvas(bitmap);
-    TextRenderContext text_render_ctx = text_renderer_->BeginDraw(bitmap);
+    std::optional<TextRenderContext> text_render_ctx = text_renderer_->BeginDraw(bitmap);
+    if (!text_render_ctx) {
+        log_->e("RegionRenderer: TextRenderer::BeginDraw() failed");
+        return Err(RegionRenderError::kOtherError);
+    }
 
     // Paint the complete background layer before any enclosure or glyph.
     // B62 line boxes may overlap when lineHeight is smaller than the glyph
@@ -288,7 +292,7 @@ auto RegionRenderer::RenderCaptionRegion(const CaptionRegion& region,
         // Draw char
         if (type == CaptionCharType::kText) {
             B62FontRenderer::DrawStatus embedded_status = b62_font_renderer_.DrawChar(
-                *text_renderer_, text_render_ctx, char_x, char_y, ch.codepoint,
+                *text_renderer_, *text_render_ctx, char_x, char_y, ch.codepoint,
                 style, ch.text_color, stroke_color, stroke_width,
                 char_width, char_height, aspect_ratio, underline_info);
             if (embedded_status == B62FontRenderer::DrawStatus::kOK) {
@@ -299,36 +303,37 @@ auto RegionRenderer::RenderCaptionRegion(const CaptionRegion& region,
                 log_->w("RegionRenderer: B62 embedded font rendering failed for U+%04X; falling back",
                         ch.codepoint);
             }
-            // Do automatic fallback rendering by default.
-            TextRenderFallbackPolicy fallback_policy = TextRenderFallbackPolicy::kAutoFallback;
+            auto draw_char = [&](uint32_t codepoint, TextRenderFallbackPolicy policy) -> TextRenderStatus {
+                return text_renderer_->DrawChar(*text_render_ctx, char_x, char_y,
+                                                codepoint, style, ch.text_color, stroke_color,
+                                                stroke_width, char_width, char_height, aspect_ratio,
+                                                underline_info, policy);
+            };
+
+            TextRenderStatus status = TextRenderStatus::kOtherError;
             if (ch.pua_codepoint) {
-                // If ch contains an alternative PUA codepoint, it should be an additional symbol (gaiji)
-                // Manually fallback to PUA(Private Use Area) codepoint on failure
-                fallback_policy = TextRenderFallbackPolicy::kFailOnCodePointNotFound;
-            }
-            TextRenderStatus status = text_renderer_->DrawChar(text_render_ctx, char_x, char_y,
-                                                               ch.codepoint, style, ch.text_color, stroke_color,
-                                                               stroke_width, char_width, char_height, aspect_ratio,
-                                                               underline_info, fallback_policy);
-            if (status == TextRenderStatus::kOK) {
-                succeed++;
-            } else if (status == TextRenderStatus::kCodePointNotFound && ch.pua_codepoint) {
-                // Additional symbol (gaiji)'s Unicode codepoint not found in font
-                // Try fallback rendering with pua_codepoint
-                status = text_renderer_->DrawChar(text_render_ctx, char_x, char_y,
-                                                  ch.pua_codepoint, style, ch.text_color, stroke_color,
-                                                  stroke_width, char_width, char_height, aspect_ratio,
-                                                  underline_info, TextRenderFallbackPolicy::kAutoFallback);
+                // Gaiji lookup order: main(unicode) -> main(pua) -> font family(unicode) -> font family(pua)
+                // -> system fallback(unicode). System fallback never handles PUA codepoints.
+                status = draw_char(ch.codepoint, TextRenderFallbackPolicy::kFailOnCodePointNotFound);
                 if (status == TextRenderStatus::kCodePointNotFound) {
-                    // If failed, try fallback rendering with Unicode codepoint again
-                    status = text_renderer_->DrawChar(text_render_ctx, char_x, char_y,
-                                                      ch.codepoint, style, ch.text_color, stroke_color,
-                                                      stroke_width, char_width, char_height, aspect_ratio,
-                                                      underline_info, TextRenderFallbackPolicy::kAutoFallback);
+                    status = draw_char(ch.pua_codepoint, TextRenderFallbackPolicy::kFailOnCodePointNotFound);
                 }
+                if (status == TextRenderStatus::kCodePointNotFound) {
+                    status = draw_char(ch.codepoint, TextRenderFallbackPolicy::kFontFamilyFallbackOnly);
+                }
+                if (status == TextRenderStatus::kCodePointNotFound) {
+                    status = draw_char(ch.pua_codepoint, TextRenderFallbackPolicy::kFontFamilyFallbackOnly);
+                }
+                if (status == TextRenderStatus::kCodePointNotFound) {
+                    status = draw_char(ch.codepoint, TextRenderFallbackPolicy::kAutoFallback);
+                }
+            } else {
+                status = draw_char(ch.codepoint, TextRenderFallbackPolicy::kAutoFallback);
             }
 
-            if (status != TextRenderStatus::kOK){
+            if (status == TextRenderStatus::kOK) {
+                succeed++;
+            } else {
                 log_->e("RegionRenderer: TextRenderer::DrawChar() returned error: %d", static_cast<int>(status));
                 if (status == TextRenderStatus::kFontNotFound) {
                     has_font_not_found_error = true;
@@ -340,7 +345,7 @@ auto RegionRenderer::RenderCaptionRegion(const CaptionRegion& region,
             }
         } else if (replace_drcs_ && type == CaptionCharType::kDRCSReplaced) {
             // Draw replaced DRCS (alternative ucs4)
-            TextRenderStatus status = text_renderer_->DrawChar(text_render_ctx, char_x, char_y,
+            TextRenderStatus status = text_renderer_->DrawChar(*text_render_ctx, char_x, char_y,
                                                                ch.codepoint, style, ch.text_color, stroke_color,
                                                                stroke_width, char_width, char_height, aspect_ratio,
                                                                underline_info, TextRenderFallbackPolicy::kAutoFallback);
@@ -387,7 +392,7 @@ auto RegionRenderer::RenderCaptionRegion(const CaptionRegion& region,
         }
     }
 
-    text_renderer_->EndDraw(text_render_ctx);
+    text_renderer_->EndDraw(*text_render_ctx);
 
     // If there's no successfully rendered char, return RegionRenderError
     if (char_count > 0 && succeed == 0) {
