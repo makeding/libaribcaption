@@ -157,7 +157,8 @@ B62DecodeStatus B62DecoderImpl::DecodeInternal(const uint8_t* ttml_data,
 
     B62TimedContent timed_content = B62CollectTimedContent(body);
     if (timed_content.empty()) {
-        return B62DecodeStatus::kNoCaption;
+        return options.operation_mode == B62OperationMode::kLive
+            ? B62DecodeStatus::kNoCaption : emit_clear();
     }
 
     std::vector<B62InlineTimeline> inline_timelines;
@@ -437,7 +438,7 @@ B62DecodeStatus B62DecoderImpl::DecodeInternal(const uint8_t* ttml_data,
             document_metadata);
     } else {
         if (!has_presentation_content) {
-            return B62DecodeStatus::kNoCaption;
+            return emit_clear();
         }
         B62PresentationState document_state;
         document_state.Commit(std::move(presentation));

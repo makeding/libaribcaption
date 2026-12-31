@@ -450,6 +450,28 @@ int main() {
     assert(document_result.captions.empty());
     assert(!document_result.sidecar);
 
+    // A non-live document replaces the display even when its body contains
+    // only an empty paragraph, as broadcast in segment mode by NHK BSP4K.
+    constexpr char kEmptyBodyTTML[] =
+        R"TTML(<tt xmlns="http://www.w3.org/ns/ttml"><head/><body><div><p><span/></p></div></body></tt>)TTML";
+    aribcaption::B62DecodeOptions empty_body_options;
+    empty_body_options.operation_mode = aribcaption::B62OperationMode::kSegment;
+    empty_body_options.ignore_document_timing = true;
+    empty_body_options.document_pts = 12345;
+    status = decoder.DecodeDocument(
+        reinterpret_cast<const uint8_t*>(kEmptyBodyTTML), std::strlen(kEmptyBodyTTML),
+        empty_body_options, resource_context, document_result);
+    assert(status == aribcaption::B62DecodeStatus::kGotCaption);
+    assert(document_result.captions.size() == 1);
+    assert(document_result.captions[0].pts == 12345);
+    assert(document_result.captions[0].regions.empty());
+    assert((document_result.captions[0].flags & aribcaption::kCaptionFlagsClearScreen) != 0);
+    empty_body_options.operation_mode = aribcaption::B62OperationMode::kLive;
+    status = decoder.DecodeDocument(
+        reinterpret_cast<const uint8_t*>(kEmptyBodyTTML), std::strlen(kEmptyBodyTTML),
+        empty_body_options, resource_context, document_result);
+    assert(status == aribcaption::B62DecodeStatus::kNoCaption);
+
     status = decoder.DecodeDocument(reinterpret_cast<const uint8_t*>(kOverlongCenteredTTML),
                                     std::strlen(kOverlongCenteredTTML), resource_options,
                                     resource_context, document_result);
