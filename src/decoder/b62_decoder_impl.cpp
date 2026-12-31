@@ -157,8 +157,7 @@ B62DecodeStatus B62DecoderImpl::DecodeInternal(const uint8_t* ttml_data,
 
     B62TimedContent timed_content = B62CollectTimedContent(body);
     if (timed_content.empty()) {
-        return options.operation_mode == B62OperationMode::kLive
-            ? B62DecodeStatus::kNoCaption : emit_clear();
+        return B62DecodeStatus::kNoCaption;
     }
 
     std::vector<B62InlineTimeline> inline_timelines;
